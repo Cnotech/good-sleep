@@ -85,7 +85,6 @@ onMounted(() => {
   setInterval(() => {
     if (document.visibilityState === "visible") s.refresh();
   }, 5000);
-  setInterval(() => s.ts++, 1000);
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) s.refresh();
   });

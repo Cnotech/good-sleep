@@ -30,7 +30,15 @@ import ConfirmRemoval from "@/components/ConfirmRemoval.vue";
 import { ref, computed } from "vue";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
-import { useApp, copy, minute, type Router, type Report } from "./store";
+import {
+  useApp,
+  copy,
+  minute,
+  isUplink,
+  type Router,
+  type Report,
+} from "./store";
+import RouterInterfaces from "./components/RouterInterfaces.vue";
 import {
   ChevronDown,
   Plus,
@@ -46,6 +54,7 @@ import Modal from "./components/Modal.vue";
 const s = useApp(),
   data = computed(() => s.data!),
   edit = ref<Router>(),
+  lan = ref<Router>(),
   del = ref<Router>(),
   report = ref<Report>(),
   secret = ref(""),
@@ -57,6 +66,53 @@ const interfaces = computed(
     s.status(edit.value?.id ?? "")?.report.interfaces ??
     [],
 );
+const currentReport = computed(
+  () => lan.value && s.status(lan.value.id)?.report,
+);
+const bound = computed(() =>
+  data.value.devices.filter((row) => row.data.router === lan.value?.id),
+);
+const portOptions = computed(() =>
+  (currentReport.value?.interfaces ?? []).map((port) => {
+    const matches = bound.value.filter((row) => s.port(row.data) === port);
+    const names = matches
+      .slice(0, 2)
+      .map((row) => row.data.name)
+      .join("、");
+    return {
+      value: port,
+      name: port,
+      description: names
+        ? names + (matches.length > 2 ? " 等 " + matches.length + " 台" : "")
+        : port === s.router(lan.value!.id)?.interface
+          ? "当前接口"
+          : "",
+    };
+  }),
+);
+const conflicting = computed(() =>
+  bound.value.filter((row) => {
+    const port = s.port(row.data);
+    return port && port !== lan.value?.interface;
+  }),
+);
+function configureLan(r: Router) {
+  lan.value = copy(r);
+  rev.value = data.value.revision;
+}
+async function saveLan() {
+  if (!lan.value) return;
+  const { id, interface: port } = lan.value;
+  if (
+    await s.act(
+      "router_interface",
+      { id, interface: port, revision: rev.value },
+      "LAN 限速接口已切换至 " + port,
+    )
+  ) {
+    lan.value = undefined;
+  }
+}
 function start(r?: Router) {
   edit.value = r
     ? copy(r)
@@ -169,9 +225,7 @@ async function keyFile(e: Event) {
         <div class="grow">
           <h3>{{ r.name }}</h3>
           <small>{{
-            r.kind === "mock"
-              ? "仅模拟"
-              : r.user + "@" + r.host + ":" + r.port + " · " + r.interface
+            r.kind === "mock" ? "仅模拟" : r.user + "@" + r.host + ":" + r.port
           }}</small>
         </div>
         <span class="dotlabel" :class="{ warn: s.status(r.id)?.error }">{{
@@ -185,6 +239,19 @@ async function keyFile(e: Event) {
       <Notice v-if="s.status(r.id)?.error">
         {{ s.status(r.id)?.error }}
       </Notice>
+      <RouterInterfaces
+        v-if="r.kind !== 'mock'"
+        :router="r"
+        :report="s.status(r.id)?.report"
+      >
+        <Button
+          variant="outline"
+          size="sm"
+          class="ml-auto"
+          @click="configureLan(r)"
+          >配置接口</Button
+        >
+      </RouterInterfaces>
       <template v-if="s.status(r.id)?.report.version"
         ><div class="softbox">
           <b>{{ s.status(r.id)?.report.version }}</b>
@@ -233,6 +300,68 @@ async function keyFile(e: Event) {
       </div>
     </Card>
   </div>
+  <Modal
+    v-if="lan"
+    title="配置 LAN 限速接口"
+    :description="lan.name + ' · 当前接口 ' + s.router(lan.id)?.interface"
+    @close="lan = undefined"
+  >
+    <form class="stack" @submit.prevent="saveLan">
+      <p class="help">
+        选择终端接入的 LAN 口。切换后保留这条连接的
+        {{ bound.length }} 台终端及其规则，无需重新输入 SSH 凭据。
+      </p>
+      <ChoiceGroup
+        v-if="portOptions.length"
+        title="检测到的 LAN 接口"
+        :options="portOptions"
+        v-model="lan.interface"
+      />
+      <Field class="field">
+        <FieldLabel for="lan-interface">LAN 实际接口</FieldLabel>
+        <Input
+          id="lan-interface"
+          v-model.trim="lan.interface"
+          maxlength="15"
+          required
+          autocomplete="off"
+        />
+      </Field>
+      <Notice v-if="isUplink(currentReport, lan.interface)"
+        >{{ lan.interface }} 是外网出口，请选择 LAN 接口。</Notice
+      >
+      <Notice v-else-if="conflicting.length"
+        >检测到 {{ conflicting[0].data.name }} 接在
+        {{ s.port(conflicting[0].data) }}，选择
+        {{
+          lan.interface
+        }}
+        可能无法限制该终端。不同端口可以分别添加连接。</Notice
+      >
+      <DialogFooter class="actions flex-row">
+        <Button
+          type="button"
+          variant="ghost"
+          :disabled="s.busy"
+          @click="lan = undefined"
+          >取消</Button
+        >
+        <Button
+          type="submit"
+          :disabled="
+            s.busy ||
+            !lan.interface ||
+            lan.interface === s.router(lan.id)?.interface ||
+            isUplink(currentReport, lan.interface)
+          "
+        >
+          <LoaderCircle v-if="s.busy" class="animate-spin" />{{
+            s.busy ? "正在验证…" : "验证并切换"
+          }}
+        </Button>
+      </DialogFooter>
+    </form>
+  </Modal>
   <Modal
     v-if="edit"
     :title="edit.id ? '编辑 OpenWrt' : '连接 OpenWrt'"
@@ -366,6 +495,7 @@ async function keyFile(e: Event) {
       </template>
       <template v-if="step === 3 && report">
         <h3>{{ report.version }}</h3>
+        <RouterInterfaces :router="edit" :report="report" />
         <p>发现 {{ report.clients.length }} 台设备 · {{ report.lan }}</p>
         <p class="help">
           可选物理接口 {{ report.interfaces.join("、") || "请手动核对" }}
@@ -398,7 +528,11 @@ async function keyFile(e: Event) {
           >上一步</Button
         ><Button
           type="submit"
-          :disabled="s.busy || (step === 3 && !report?.download)"
+          :disabled="
+            s.busy ||
+            (step === 3 &&
+              (!report?.download || isUplink(report, edit.interface)))
+          "
           ><LoaderCircle class="animate-spin" v-if="s.busy" />{{
             s.busy
               ? "正在连接…"

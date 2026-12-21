@@ -1,16 +1,22 @@
 use crate::{
     adapters::{self, Targets},
     model::*,
-    store::App,
+    store::{App, LimitTest},
 };
 use anyhow::{Result, ensure};
 use chrono::{Datelike, Duration as Days};
+use std::collections::HashMap;
 use tokio::time::{Duration, sleep, timeout};
-fn target(c: &Config, id: &str, t: Time) -> (Targets, u64) {
+fn target(c: &Config, id: &str, t: Time, tests: &HashMap<String, LimitTest>) -> (Targets, u64) {
     let mut limits = Targets::new();
     let ts = stamp(t);
     let mut ttl = 180;
     for d in c.devices.iter().filter(|d| d.router == id) {
+        if let Some(test) = tests.get(&d.id).filter(|test| test.expires > ts) {
+            ttl = ttl.min(test.expires - ts);
+            limits.insert(d.mac.clone(), test.limit.clone());
+            continue;
+        }
         if d.pass.is_some_and(|end| end > ts) {
             continue;
         }
@@ -29,8 +35,15 @@ pub async fn run(app: App) {
             let t = now();
             let ts = stamp(t);
             let mut db = app.lock();
+            db.limit_tests.retain(|_, test| test.expires > ts);
             for r in db.data.cfg.routers.clone() {
-                let (limits, ttl) = target(&db.data.cfg, &r.id, t);
+                let (limits, ttl) = target(&db.data.cfg, &r.id, t, &db.limit_tests);
+                let testing = db
+                    .data
+                    .cfg
+                    .devices
+                    .iter()
+                    .any(|d| d.router == r.id && db.limit_tests.contains_key(&d.id));
                 let secret = db.data.secrets[&r.id].clone();
                 let status = db.status.entry(r.id.clone()).or_default();
                 if status.busy
@@ -83,7 +96,7 @@ pub async fn run(app: App) {
                                             .map(|d| d.name.clone())
                                             .unwrap_or_else(|| mac.clone()),
                                         format!(
-                                            "已限速 ↓ {}  ↑ {}",
+                                            "已下发限速规则 ↓ {}  ↑ {}",
                                             fmt(limit.down),
                                             fmt(limit.up)
                                         ),
@@ -109,7 +122,8 @@ pub async fn run(app: App) {
                             s.next = if s.applied.is_empty() {
                                 checked + 60
                             } else {
-                                (checked + 45).min(ts + ttl as i64)
+                                let interval = if testing { 25 } else { 45 };
+                                (checked + interval).min(ts + ttl as i64)
                             };
                         }
                         Err(e) => {
@@ -125,6 +139,8 @@ pub async fn run(app: App) {
                     for (kind, name, text) in events {
                         db.log(kind, &name, &text);
                     }
+                    // A dialog may have closed while this router was busy.
+                    app.notify.notify_one();
                 });
             }
         }
@@ -203,10 +219,35 @@ mod tests {
     #[test]
     fn skip_intermediate_stage_after_pass() {
         let c:Config=serde_json::from_value(serde_json::json!({"rules":[{"id":"r","name":"test","enabled":true,"work":{"stages":[{"at":"00:00","down":1600000},{"at":"01:00","down":160000}],"end":"09:00"},"off":null,"same":true,"anchor":"wake"}],"devices":[{"id":"d","router":"a","name":"device","mac":"m","rule":"r","icon":"phone","pass":stamp("2026-10-12T01:15:00".parse().unwrap())}]})).unwrap();
-        let at = |s: &str| target(&c, "a", s.parse().unwrap());
+        let at = |s: &str| target(&c, "a", s.parse().unwrap(), &HashMap::new());
         assert!(at("2026-10-12T01:14:59").0.is_empty());
         assert_eq!(at("2026-10-12T01:15:00").0["m"].down, Some(160000));
         assert_eq!(at("2026-10-12T08:59:00").1, 60);
         assert!(at("2026-10-12T09:00:00").0.is_empty());
+    }
+    #[test]
+    fn test_overrides_pass_and_expires_into_current_stage() {
+        let t: Time = "2026-10-12T00:59:30".parse().unwrap();
+        let c:Config=serde_json::from_value(serde_json::json!({
+            "rules":[{"id":"r","name":"test","enabled":true,"work":{"stages":[{"at":"00:00","down":1600000},{"at":"01:00","down":160000}],"end":"09:00"},"off":null,"same":true,"anchor":"wake"}],
+            "devices":[{"id":"d","router":"a","name":"device","mac":"m","rule":"r","icon":"phone","pass": stamp(t)+20}]
+        })).unwrap();
+        let tests = HashMap::from([(
+            "d".into(),
+            LimitTest {
+                token: "token".into(),
+                limit: Limit {
+                    down: None,
+                    up: Some(8000),
+                },
+                expires: stamp(t) + 60,
+            },
+        )]);
+        let (active, ttl) = target(&c, "a", t, &tests);
+        assert_eq!(active["m"].up, Some(8000));
+        assert_eq!(ttl, 60);
+        assert!(target(&c, "a", t, &HashMap::new()).0.is_empty());
+        let (restored, _) = target(&c, "a", t + Days::seconds(60), &tests);
+        assert_eq!(restored["m"].down, Some(160000));
     }
 }

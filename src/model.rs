@@ -93,6 +93,21 @@ pub struct Limit {
     pub down: Option<u64>,
     pub up: Option<u64>,
 }
+impl Limit {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.down.is_some() || self.up.is_some(),
+            "至少需要限制一个方向"
+        );
+        for bps in [self.down, self.up].into_iter().flatten() {
+            ensure!(
+                (8000..=10_000_000_000).contains(&bps) && bps % 1000 == 0,
+                "限速需在 8 Kbps 至 10 Gbps 之间，精度为 1 Kbps"
+            );
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Stage {
     pub at: String,
@@ -158,16 +173,7 @@ impl Plan {
         let first = minutes(&self.stages[0].at)?;
         let mut times = vec![];
         for s in &self.stages {
-            ensure!(
-                s.limit.down.is_some() || s.limit.up.is_some(),
-                "阶段至少需要限制一个方向"
-            );
-            for bps in [s.limit.down, s.limit.up].into_iter().flatten() {
-                ensure!(
-                    (8000..=10_000_000_000).contains(&bps) && bps % 1000 == 0,
-                    "限速需在 8 Kbps 至 10 Gbps 之间，精度为 1 Kbps"
-                );
-            }
+            s.limit.validate()?;
             let raw = minutes(&s.at)?;
             let time = if raw < first { raw + 1440 } else { raw };
             ensure!(

@@ -34,12 +34,15 @@ import {
   Trash2,
   RefreshCw,
   MonitorSmartphone,
+  Gauge,
 } from "lucide-vue-next";
 import DeviceIcon from "./components/DeviceIcon.vue";
+import LimitTest from "./components/LimitTest.vue";
 import Modal from "./components/Modal.vue";
 const s = useApp(),
   data = computed(() => s.data!),
   edit = ref<Device>(),
+  testing = ref<Device>(),
   del = ref<Device>(),
   keyword = ref(""),
   rev = ref(0);
@@ -144,21 +147,20 @@ async function remove() {
         v-model="keyword" /><InputGroupAddon><Search /></InputGroupAddon
     ></InputGroup>
     <Card class="panel list">
-      <div
-        class="device row"
-        v-for="{ data: d, desired, pass } in rows"
-        :key="d.id"
-      >
+      <div class="device row" v-for="row in rows" :key="row.data.id">
         <div class="line">
-          <DeviceIcon :icon="d.icon" />
+          <DeviceIcon :icon="row.data.icon" />
           <div>
-            <h3>{{ d.name }}</h3>
+            <h3>{{ row.data.name }}</h3>
             <small
-              >{{ s.router(d.router)?.name }} ·
+              >{{ s.router(row.data.router)?.name }} ·
+              <template v-if="s.port(row.data)"
+                >{{ s.port(row.data) }} ·
+              </template>
               {{
-                s.status(d.router)?.error
+                s.status(row.data.router)?.error
                   ? "状态未知"
-                  : find(d)?.online
+                  : find(row.data)?.online
                     ? "在线"
                     : "未确认在线"
               }}</small
@@ -166,32 +168,52 @@ async function remove() {
           </div>
         </div>
         <div>
-          <span class="mono">{{ d.mac }}</span>
-          <p class="help" :title="find(d)?.ipv6">
-            {{ find(d)?.ip || find(d)?.ipv6 || "暂无地址" }}
+          <span class="mono">{{ row.data.mac }}</span>
+          <p class="help" :title="find(row.data)?.ipv6">
+            {{ find(row.data)?.ip || find(row.data)?.ipv6 || "暂无地址" }}
           </p>
         </div>
         <div>
-          <b>{{ s.rule(d.rule)?.name || "未绑定规则" }}</b>
-          <p class="help">
+          <b>{{ s.rule(row.data.rule)?.name || "未绑定规则" }}</b>
+          <p v-if="s.portMismatch(row.data)" class="text-xs text-[var(--red)]">
+            {{ s.portMismatch(row.data) }}
+          </p>
+          <p v-else-if="row.testing && row.desired" class="help">
+            {{ s.pending(row) ? "测试同步中" : "测试" }} ↓
+            {{ rate(row.desired.down) }} ↑ {{ rate(row.desired.up) }}
+          </p>
+          <p v-else class="help">
             {{
-              pass
+              row.pass
                 ? "临时放行"
-                : desired
-                  ? "计划 ↓ " + rate(desired.down) + " ↑ " + rate(desired.up)
+                : row.desired
+                  ? "计划 ↓ " +
+                    rate(row.desired.down) +
+                    " ↑ " +
+                    rate(row.desired.up)
                   : "计划不限速"
             }}
           </p>
         </div>
         <div class="line justify-end">
-          <Button variant="outline" size="sm" @click="start(d)"
+          <Button
+            variant="outline"
+            size="sm"
+            :disabled="row.testing"
+            @click="testing = row.data"
+            ><Gauge />{{ row.testing ? "测试中" : "测试" }}</Button
+          >
+          <Button variant="outline" size="sm" @click="start(row.data)"
             ><Pencil />编辑</Button
-          ><IconAction label="移除终端" @click="del = d"><Trash2 /></IconAction>
+          ><IconAction label="移除终端" @click="del = row.data"
+            ><Trash2
+          /></IconAction>
         </div>
       </div>
       <p v-if="!rows.length" class="help p-6">未找到匹配的终端</p>
     </Card></template
   >
+  <LimitTest v-if="testing" :device="testing" @close="testing = undefined" />
   <Modal
     v-if="edit"
     :title="edit.id ? '编辑终端' : '添加终端'"

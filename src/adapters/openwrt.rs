@@ -71,10 +71,14 @@ async fn login(r: &Router, secret: &str) -> Result<Session> {
     ensure!(auth.success(), "SSH 认证失败，请检查用户名和凭据");
     Ok(s)
 }
+fn shell_script(script: &str) -> String {
+    // OpenWrt sh treats a trailing CR as part of the last argument.
+    script.replace("\r\n", "\n")
+}
 async fn exec(s: &Session, script: String) -> Result<String> {
     let mut ch = s.channel_open_session().await?;
     ch.exec(true, "sh -s").await?;
-    ch.data(script.as_bytes()).await?;
+    ch.data(shell_script(&script).as_bytes()).await?;
     ch.eof().await?;
     let (mut out, mut err, mut exit) = (Vec::new(), Vec::new(), None);
     while let Some(msg) = ch.wait().await {
@@ -120,6 +124,40 @@ fn parse(data: &str) -> Result<Report> {
             "version" => r.version = v.to_owned(),
             "lan" => r.lan = v.into(),
             "iface" => r.interfaces.push(v.into()),
+            "wan4" | "wan6" | "uplink4" | "uplink6" => {
+                let routes = if key.ends_with('4') {
+                    &mut r.wan4
+                } else {
+                    &mut r.wan6
+                };
+                let mut fields = v.split_ascii_whitespace();
+                let Some(device) = fields.next() else {
+                    continue;
+                };
+                if key.starts_with("wan") {
+                    if !routes.iter().any(|w| w.device == device) {
+                        routes.push(Uplink {
+                            device: device.into(),
+                            ..Default::default()
+                        });
+                    }
+                } else if let Some(w) = routes.iter_mut().find(|w| w.device == device) {
+                    w.logical = fields.next().unwrap_or_default().into();
+                    w.physical = fields.next().unwrap_or_default().into();
+                }
+            }
+            "fdb" => {
+                if let Some((mac, port)) = v.split_once(' ')
+                    && let Ok(mac) = mac_addr(mac)
+                    && r.interfaces.iter().any(|name| name == port)
+                {
+                    // Conflicting entries (e.g. several VLANs) are inconclusive.
+                    let known = r.ports.entry(mac).or_insert_with(|| port.to_owned());
+                    if known != port {
+                        known.clear();
+                    }
+                }
+            }
             "missing" => r.missing.push(v.into()),
             "clash" => r.clash = true,
             "v4" | "v6" if net(v) => r.nets.push(v.into()),
@@ -158,6 +196,9 @@ fn parse(data: &str) -> Result<Report> {
         }
     }
     r.clients = clients.into_values().collect();
+    r.ports.retain(|_, port| !port.is_empty());
+    let interfaces = std::mem::take(&mut r.interfaces);
+    r.interfaces = interfaces.into_iter().filter(|i| !r.is_uplink(i)).collect();
     r.nets.sort();
     r.nets.dedup();
     if r.nets.iter().all(|s| !s.contains('.')) {
@@ -269,6 +310,47 @@ impl Adapter for OpenWrt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separate_default_routes_from_lan_members() {
+        let r = parse("wan4 pppoe-wan\nwan4 wwan0\nwan6 eth1\nwan6 eth1\nuplink4 pppoe-wan wan eth1\nuplink6 eth1 wan6 eth1\niface eth1\niface eth2\nlan br-lan\ndone\n").unwrap();
+        assert_eq!(r.wan4.len(), 2);
+        assert_eq!(r.wan4[0].logical, "wan");
+        assert_eq!(r.wan4[0].physical, "eth1");
+        assert_eq!(r.wan6.len(), 1);
+        assert_eq!(r.wan6[0].device, "eth1");
+        assert!(r.is_uplink("pppoe-wan") && r.is_uplink("eth1"));
+        assert_eq!(r.interfaces, ["eth2"]);
+        assert!(parse("done\n").unwrap().wan4.is_empty());
+    }
+    #[test]
+    fn only_reports_unambiguous_bridge_members() {
+        let report = parse(
+            "iface eth0\niface eth2\nlan br-lan\n\
+            fdb 02:00:00:00:00:aa eth2\nfdb 02:00:00:00:00:aa eth2\n\
+            fdb 02:00:00:00:00:bb eth0\nfdb 02:00:00:00:00:bb eth2\n\
+            fdb 02:00:00:00:00:cc other\ndone\n",
+        )
+        .unwrap();
+        assert_eq!(report.ports.len(), 1);
+        assert_eq!(report.ports["02:00:00:00:00:AA"], "eth2");
+    }
+    #[test]
+    fn normalizes_windows_script_lines_after_header() {
+        let header = header(&Router {
+            id: "abcde123".into(),
+            interface: "eth0".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for script in [include_str!("probe.sh"), include_str!("apply.sh")] {
+            let lf = script.replace("\r\n", "\n");
+            let crlf = lf.replace('\n', "\r\n");
+            assert_eq!(
+                shell_script(&format!("{header}{crlf}")),
+                format!("{header}{lf}")
+            );
+        }
+    }
     #[test]
     fn rejects_injection() {
         assert!(!net("10.0.0.0/0"));

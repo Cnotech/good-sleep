@@ -14,10 +14,19 @@ pub struct Found {
     pub online: bool,
 }
 #[derive(Clone, Default, Serialize)]
+pub struct Uplink {
+    pub device: String,
+    pub logical: String,
+    pub physical: String,
+}
+#[derive(Clone, Default, Serialize)]
 pub struct Report {
     pub version: String,
     pub lan: String,
     pub interfaces: Vec<String>,
+    pub ports: BTreeMap<String, String>,
+    pub wan4: Vec<Uplink>,
+    pub wan6: Vec<Uplink>,
     pub nets: Vec<String>,
     pub missing: Vec<String>,
     pub clash: bool,
@@ -25,6 +34,14 @@ pub struct Report {
     pub download: bool,
     pub upload: bool,
     pub ipv6: bool,
+}
+impl Report {
+    pub fn is_uplink(&self, name: &str) -> bool {
+        self.wan4
+            .iter()
+            .chain(&self.wan6)
+            .any(|w| w.device == name || w.physical == name)
+    }
 }
 #[async_trait]
 pub trait Adapter: Send + Sync {

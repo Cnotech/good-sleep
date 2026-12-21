@@ -28,11 +28,14 @@
 | --- | --- |
 | setup / login / password / logout | password，改密还需 new |
 | fingerprint / inspect / router | router 对象，后两步需 secret |
+| router_interface | 已保存的 OpenWrt 连接 id、新的 LAN 接口名 interface、revision。沿用原地址、指纹和凭据，先检测再切换 |
 | refresh | 路由器 id |
 | device | device 对象，rule 为单一 ID 或 null |
 | rule | rule 对象，可选 devices 为选中终端 ID 的完整列表 |
 | delete | kind 为 router、device 或 rule，另传 id |
 | pass | 终端 id 和 minutes，限 30 或 60 |
+| test_start | 终端 id 和 limit（down、up 以 bit/s 计，留空用 null），返回本次测试的 token |
+| test_renew / test_stop | 终端 id 和本次测试的 token。弹窗每 15 秒续期，60 秒未续期自动结束 |
 | calendar / preview | date 为起始日期，分别返回 42 天与 7 天，预览还需 rule |
 | override / year / update | 单日使用 date 和 off，null 清除修正。导入用 year 对象。联网更新无参数 |
 | settings / logs | auto_update 开关，或可选的日志分页游标 before |

@@ -44,9 +44,12 @@ fn state(app: &App) -> Value {
         .iter()
         .map(|d| {
             let w = c.window(d, t);
-            let limit = c.desired(d, t);
-            let pass = d.pass.filter(|p| *p > ts);
-            json!({"data":d,"window":w,"desired":limit,"pass":pass})
+            let test = db.limit_tests.get(&d.id).filter(|test| test.expires > ts);
+            let limit = test
+                .map(|test| test.limit.clone())
+                .or_else(|| c.desired(d, t));
+            let pass = d.pass.filter(|p| *p > ts && test.is_none());
+            json!({"data":d,"window":w,"desired":limit,"pass":pass,"testing":test.is_some()})
         })
         .collect();
     json!({
@@ -170,11 +173,85 @@ pub async fn post(State(app): State<App>, headers: HeaderMap, Json(q): Json<Valu
             .into_response()
     })
 }
+const TEST_LEASE: i64 = 60;
+
+fn limit_test(app: &App, q: &Value, op: &str, ts: i64) -> Result<Value> {
+    let id = strval(q, "id");
+    let mut db = app.lock();
+    let expires = ts + TEST_LEASE;
+    if op == "test_start" {
+        changed(&db, q)?;
+        let dev = db
+            .data
+            .cfg
+            .devices
+            .iter()
+            .find(|d| d.id == id)
+            .context("终端不存在")?;
+        ensure!(
+            db.limit_tests.get(id).is_none_or(|test| test.expires <= ts),
+            "该终端正在其他窗口测试"
+        );
+        let limit: Limit = value(q, "limit")?;
+        limit.validate()?;
+        if let Some(st) = db
+            .status
+            .get(&dev.router)
+            .filter(|s| !s.report.version.is_empty())
+        {
+            if let Some(port) = st.report.ports.get(&dev.mac)
+                && let Some(router) = db.data.cfg.routers.iter().find(|r| r.id == dev.router)
+            {
+                ensure!(
+                    port == &router.interface,
+                    "终端接在 {port}，当前限速接口为 {}。请核对路由器的 LAN 实际接口。",
+                    router.interface
+                );
+            }
+            ensure!(
+                limit.down.is_none() || st.report.download,
+                "此接口不支持下载限速"
+            );
+            ensure!(
+                limit.up.is_none() || st.report.upload,
+                "此接口不支持上传限速"
+            );
+        }
+        let token = random_id();
+        db.limit_tests.insert(
+            id.to_owned(),
+            LimitTest {
+                token: token.clone(),
+                limit,
+                expires,
+            },
+        );
+        app.notify.notify_one();
+        return Ok(json!({"token":token}));
+    }
+    // A stale tab cannot renew or release a newer test. Cleanup must still
+    // work after unrelated configuration edits changed the revision.
+    let test = db
+        .limit_tests
+        .get_mut(id)
+        .filter(|t| t.token == strval(q, "token"));
+    if op == "test_renew" {
+        test.filter(|t| t.expires > ts)
+            .context("测试已结束，请重新开始")?
+            .expires = expires;
+    } else if test.is_some() {
+        db.limit_tests.remove(id);
+        app.notify.notify_one();
+    }
+    Ok(json!({}))
+}
+
 async fn action(app: App, q: &Value, op: &str) -> Result<Value> {
     let id = strval(q, "id");
     let t = now();
     let ts = stamp(t);
     match op {
+        "test_start" | "test_stop" | "test_renew" => return limit_test(&app, q, op, ts),
         "logs" => return app.lock().logs(q["before"].as_i64().unwrap_or(0)),
         "calendar" | "preview" => {
             let date: Date = value(q, "date")?;
@@ -226,35 +303,37 @@ async fn action(app: App, q: &Value, op: &str) -> Result<Value> {
             ensure!(r.kind == "openwrt", "请选择 OpenWrt");
             return Ok(json!({"fingerprint":adapters::fingerprint(&r).await?}));
         }
-        "inspect" | "router" => {
-            let mut r: Router = value(q, "router")?;
-            ensure!(r.kind == "openwrt", "请选择 OpenWrt");
-            label(&r.name)?;
-            let secret = strval(q, "secret").to_string();
-            ensure!(
-                !secret.is_empty() && secret.len() <= 32768,
-                "请填写 SSH 凭据"
-            );
-            if r.id.is_empty() {
-                r.id = random_id()
-            } else {
+        "inspect" | "router" | "router_interface" => {
+            // Never send a saved credential to a client-supplied address.
+            let (mut r, secret, revision) = if op == "router_interface" {
                 let db = app.lock();
-                let old = db
+                changed(&db, q)?;
+                let mut saved = db
                     .data
                     .cfg
                     .routers
                     .iter()
-                    .find(|v| v.id == r.id)
-                    .context("路由器不存在")?;
-                ensure!(old.kind == r.kind, "接入器类型不可更改");
-                if (old.host.as_str(), old.port, &old.interface) != (&r.host, r.port, &r.interface)
-                {
-                    ensure!(
-                        db.data.cfg.devices.iter().all(|d| d.router != r.id),
-                        "请先移除原接口上的终端"
-                    );
-                    can_remove(&db, &r.id)?;
-                }
+                    .find(|r| r.id == id)
+                    .context("路由器不存在")?
+                    .clone();
+                saved.interface = value(q, "interface")?;
+                (saved, db.data.secrets[id].clone(), db.data.cfg.revision)
+            } else {
+                (
+                    value(q, "router")?,
+                    strval(q, "secret").to_owned(),
+                    app.lock().data.cfg.revision,
+                )
+            };
+            ensure!(r.kind == "openwrt", "请选择 OpenWrt");
+            label(&r.name)?;
+            ensure!(
+                !secret.is_empty() && secret.len() <= 32768,
+                "请填写 SSH 凭据"
+            );
+            let creating = r.id.is_empty();
+            if creating {
+                r.id = random_id()
             }
             let report = timeout(
                 std::time::Duration::from_secs(60),
@@ -265,18 +344,13 @@ async fn action(app: App, q: &Value, op: &str) -> Result<Value> {
             if op == "inspect" {
                 return Ok(json!({"report":report}));
             }
-            ensure!(report.download, "接口不兼容：{}", report.missing.join("、"));
             let mut db = app.lock();
             changed(&db, q)?;
-            let mut d = db.data.clone();
-            d.cfg.routers.retain(|v| v.id != r.id);
-            d.cfg.routers.push(r.clone());
-            d.secrets.insert(r.id.clone(), secret);
-            db.save(d)?;
-            let st = db.status.entry(r.id).or_default();
-            st.report = report;
-            st.next = 0;
-            db.log("info", &r.name, "已验证并保存路由器");
+            ensure!(
+                db.data.cfg.revision == revision,
+                "配置已更改，请重新打开后再保存"
+            );
+            save_router(&mut db, r, secret, report, creating)?;
             app.notify.notify_one();
             return Ok(json!({}));
         }
@@ -358,6 +432,11 @@ async fn action(app: App, q: &Value, op: &str) -> Result<Value> {
                     .iter()
                     .find(|d| d.id == dev.id)
                     .context("终端不存在")?;
+                ensure!(
+                    (old.mac == dev.mac && old.router == dev.router)
+                        || !db.limit_tests.contains_key(&dev.id),
+                    "请先结束限速测试再更换终端"
+                );
                 if old.rule == dev.rule && old.mac == dev.mac && old.router == dev.router {
                     dev.pass = old.pass;
                 }
@@ -371,6 +450,7 @@ async fn action(app: App, q: &Value, op: &str) -> Result<Value> {
             msg
         }
         "pass" => {
+            ensure!(!db.limit_tests.contains_key(id), "请先结束限速测试");
             let mins: i64 = value(q, "minutes")?;
             ensure!(matches!(mins, 30 | 60), "只可放行 30 或 60 分钟");
             let dev = c
@@ -509,6 +589,9 @@ async fn action(app: App, q: &Value, op: &str) -> Result<Value> {
     if op == "delete" && strval(q, "kind") == "router" {
         db.status.remove(id);
     }
+    if op == "delete" && strval(q, "kind") == "device" {
+        db.limit_tests.remove(id);
+    }
     db.log("info", "管理", &message);
     app.notify.notify_one();
     Ok(json!({}))
@@ -523,12 +606,86 @@ fn can_remove(db: &Inner, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn save_router(
+    db: &mut Inner,
+    r: Router,
+    secret: String,
+    report: adapters::Report,
+    creating: bool,
+) -> Result<()> {
+    ensure!(
+        !report.is_uplink(&r.interface),
+        "{} 是外网出口，请选择终端接入的 LAN 接口",
+        r.interface
+    );
+    ensure!(report.download, "接口不兼容：{}", report.missing.join("、"));
+    let mut d = db.data.clone();
+    let mut reset = true;
+    if creating {
+        d.cfg.routers.push(r.clone());
+    } else {
+        let old = d
+            .cfg
+            .routers
+            .iter_mut()
+            .find(|old| old.id == r.id)
+            .context("路由器不存在")?;
+        ensure!(old.kind == r.kind, "接入器类型不可更改");
+        let different_host =
+            (&old.host, old.port, &old.fingerprint) != (&r.host, r.port, &r.fingerprint);
+        reset = different_host || old.interface != r.interface;
+        if reset {
+            for dev in d.cfg.devices.iter().filter(|dev| dev.router == r.id) {
+                ensure!(
+                    !different_host,
+                    "更换路由器地址或主机身份前，请先移除原有终端"
+                );
+                ensure!(
+                    !db.limit_tests.contains_key(&dev.id),
+                    "请先结束「{}」的限速测试",
+                    dev.name
+                );
+                if let Some(rule) = d
+                    .cfg
+                    .rules
+                    .iter()
+                    .find(|rule| Some(&rule.id) == dev.rule.as_ref())
+                {
+                    check_upload(&report, dev, rule)?;
+                }
+            }
+            ensure!(
+                db.status.get(&r.id).is_none_or(|s| s.applied.is_empty()),
+                "原接口仍在限速，请先结束测试或暂停生效中的规则"
+            );
+            can_remove(db, &r.id)?;
+        }
+        *old = r.clone();
+    }
+    d.secrets.insert(r.id.clone(), secret);
+    db.save(d)?;
+    let st = db.status.entry(r.id).or_default();
+    if reset {
+        *st = Status::default();
+    }
+    st.report = report;
+    st.next = 0;
+    db.log(
+        "info",
+        &r.name,
+        &format!("已验证并保存路由器，LAN 限速接口为 {}", r.interface),
+    );
+    Ok(())
+}
+
 fn validate_binding(db: &Inner, dev: &Device, rule: &Rule) -> Result<()> {
-    if rule.enabled
-        && let Some(st) = db.status.get(&dev.router)
-        && !st.report.version.is_empty()
-        && !st.report.upload
-    {
+    if let Some(st) = db.status.get(&dev.router) {
+        check_upload(&st.report, dev, rule)?;
+    }
+    Ok(())
+}
+fn check_upload(report: &adapters::Report, dev: &Device, rule: &Rule) -> Result<()> {
+    if rule.enabled && !report.version.is_empty() && !report.upload {
         let needs_upload = rule
             .work
             .iter()
@@ -547,6 +704,119 @@ fn validate_binding(db: &Inner, dev: &Device, rule: &Rule) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn interface_switch_keeps_bindings_and_checks_old_and_new_links() -> Result<()> {
+        let dir = std::env::temp_dir().join(random_id());
+        let app = App::new(&dir)?;
+        action(app.clone(), &json!({}), "demo").await?;
+        let mut db = app.lock();
+        let mut r = db.data.cfg.routers[0].clone();
+        let id = r.id.clone();
+        let dev = db.data.cfg.devices[0].clone();
+        let mut report = adapters::Report {
+            version: "test".into(),
+            download: true,
+            upload: true,
+            wan4: vec![adapters::Uplink {
+                device: "eth1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let save = |db: &mut Inner, r: &Router, report: &adapters::Report| {
+            save_router(db, r.clone(), "test".into(), report.clone(), false)
+        };
+        r.interface = "eth1".into();
+        assert!(save(&mut db, &r, &report).is_err());
+        r.interface = "eth2".into();
+        let mut other = r.clone();
+        other.host = "192.168.1.2".into();
+        assert!(save(&mut db, &other, &report).is_err());
+        db.status.entry(id.clone()).or_default().busy = true;
+        assert!(save(&mut db, &r, &report).is_err());
+        let st = db.status.get_mut(&id).unwrap();
+        st.busy = false;
+        st.applied.insert(
+            dev.mac,
+            Limit {
+                down: Some(80000),
+                up: None,
+            },
+        );
+        assert!(save(&mut db, &r, &report).is_err());
+        db.status.clear();
+        db.data.cfg.rules[0].work.as_mut().unwrap().stages[0]
+            .limit
+            .up = Some(16000);
+        report.upload = false;
+        assert!(save(&mut db, &r, &report).is_err());
+        assert_eq!(db.data.cfg.routers[0].interface, "eth0");
+        let devices = serde_json::to_value(&db.data.cfg.devices)?;
+        report.upload = true;
+        save(&mut db, &r, &report)?;
+        drop(db);
+        drop(app);
+        let reopened = App::new(&dir)?;
+        assert_eq!(reopened.lock().data.cfg.routers[0].interface, "eth2");
+        assert_eq!(
+            serde_json::to_value(&reopened.lock().data.cfg.devices)?,
+            devices
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn limit_test_lease_is_exclusive_and_does_not_edit_config() -> Result<()> {
+        let dir = std::env::temp_dir().join(random_id());
+        let app = App::new(&dir)?;
+        action(app.clone(), &json!({}), "demo").await?;
+        let snapshot = state(&app);
+        let id = &snapshot["devices"][0]["data"]["id"];
+        let ts = stamp(now());
+        let start = json!({"id":id,"limit":{"down":80000}});
+        {
+            let mut db = app.lock();
+            let dev = db.data.cfg.devices[0].clone();
+            let report = &mut db.status.entry(dev.router).or_default().report;
+            report.version = "mock".into();
+            report.download = true;
+            report.ports.insert(dev.mac, "eth2".into());
+        }
+        assert!(
+            limit_test(&app, &start, "test_start", ts)
+                .unwrap_err()
+                .to_string()
+                .contains("eth2")
+        );
+        app.lock().status.clear();
+        for down in [None, Some(7999), Some(8100)] {
+            let bad = json!({"id":id,"limit":{"down":down}});
+            assert!(limit_test(&app, &bad, "test_start", ts).is_err());
+        }
+        let first = limit_test(&app, &start, "test_start", ts)?;
+        assert!(limit_test(&app, &start, "test_start", ts).is_err());
+        let active = state(&app);
+        assert_eq!(active["devices"][0]["desired"]["down"], 80000);
+        assert_eq!(active["devices"][1], snapshot["devices"][1]);
+        let old = json!({"id":id,"token":first["token"],"revision":0});
+        limit_test(&app, &old, "test_renew", ts + 15)?;
+        assert!(limit_test(&app, &start, "test_start", ts + TEST_LEASE).is_err());
+        let expired = ts + 15 + TEST_LEASE;
+        assert!(limit_test(&app, &old, "test_renew", expired).is_err());
+        let second = limit_test(&app, &start, "test_start", expired)?;
+        limit_test(&app, &old, "test_stop", expired)?;
+        assert_eq!(state(&app)["devices"][0]["testing"], true);
+        let stop = json!({"id":id,"token":second["token"],"revision":0});
+        limit_test(&app, &stop, "test_stop", expired)?;
+        assert!(limit_test(&app, &stop, "test_renew", expired).is_err());
+        let restored = state(&app);
+        assert_eq!(restored["revision"], snapshot["revision"]);
+        assert_eq!(restored["devices"], snapshot["devices"]);
+        drop(app);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[tokio::test]
     async fn binding_constraints_and_revision() -> Result<()> {
         let dir = std::env::temp_dir().join(random_id());

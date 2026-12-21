@@ -10,6 +10,7 @@ const p = defineProps<{
   timeline?: Schedule[];
   now?: number;
   pass?: number | null;
+  mini?: { start: number; end: number; peak: number };
 }>();
 const id = "chart" + useId();
 const hover = ref<number | null>(null);
@@ -43,6 +44,11 @@ const range = computed(() => {
     return { a, b: a + p.week.length * DAY };
   }
   if (p.now != null) return { a: p.now - 8 * HOUR, b: p.now + 16 * HOUR };
+  if (p.mini) {
+    const { start, end } = p.mini;
+    const margin = (end - start) * 0.055;
+    return { a: start - margin, b: end + margin };
+  }
   // The rule editor always previews a full plan, independent of the clock.
   if (!p.w) return { a: 0, b: DAY };
   const a = p.w.stages[0].time,
@@ -72,6 +78,8 @@ const hasDown = computed(
 const MB = 8_000_000;
 const DEFAULT_REFERENCE = 10 * MB;
 const axis = computed(() => {
+  if (p.mini)
+    return { scale: p.mini.peak * 1.4, ticks: [{ value: 0, label: "0" }] };
   const peak = Math.max(
     0,
     ...(points.value.length ? points.value : (p.w?.stages ?? [])).map((s) =>
@@ -119,7 +127,7 @@ const area = computed(
   () => (hasDown.value ? down.value : up.value) + " V100 H0 Z",
 );
 const ticks = computed(() => {
-  if (p.week || !p.w) return [];
+  if (p.mini || p.week || !p.w) return [];
   const px = width.value || 300;
   const arr: number[] = [];
   if (p.now != null) {
@@ -187,9 +195,9 @@ function relativeTime(t: number, date: string) {
 }
 </script>
 <template>
-  <div class="plot" :class="{ weekly: week }">
+  <div class="plot" :class="{ weekly: week, 'mini-plot': mini }">
     <div class="axes">
-      <div class="y-axis">
+      <div v-if="!mini" class="y-axis">
         <span :style="{ top: y(null) + '%' }">不限速</span>
         <span
           v-for="tick in axis.ticks"
@@ -368,7 +376,7 @@ function relativeTime(t: number, date: string) {
         <span v-if="!detail"> · 全天不限速</span>
       </TabsContent>
     </Tabs>
-    <div v-if="detail" class="legend">
+    <div v-if="detail" :class="mini ? 'sr-only' : 'legend'">
       <span
         v-for="(s, i) in detail.stages"
         :key="s.time"
@@ -390,3 +398,23 @@ function relativeTime(t: number, date: string) {
     </div>
   </div>
 </template>
+<style scoped>
+.mini-plot .axes {
+  display: block;
+}
+.mini-plot .plotgrid {
+  height: 40px;
+  margin: 0;
+}
+.mini-plot .point {
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-width: 1.5px;
+}
+.mini-plot .tip {
+  top: auto;
+  bottom: 100%;
+  z-index: 1;
+}
+</style>

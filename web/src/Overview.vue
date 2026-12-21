@@ -25,7 +25,9 @@ const s = useApp(),
     d.value.devices.find((r) => r.data.id === passId.value),
   );
 const limits = computed(
-  () => d.value.devices.filter((r) => status(r) === "限速中").length,
+  () =>
+    d.value.devices.filter((r) => ["限速中", "测试中"].includes(status(r)))
+      .length,
 );
 const time = computed(() => cnTime(s.ts).slice(11, 19));
 const hour = computed(() => Number(time.value.slice(0, 2)));
@@ -36,8 +38,10 @@ async function allow(minutes: number) {
 function status(row: Row) {
   const st = s.status(row.data.router);
   if (st?.error || s.offline) return "状态未知";
+  if (s.portMismatch(row.data)) return "接口不符";
   if (row.pass && row.pass <= s.ts) return "同步中";
   if (!st?.synced || s.pending(row)) return "同步中";
+  if (row.testing) return "测试中";
   if (row.pass && row.pass > s.ts) return "临时放行";
   if (s.actual(row)) return "限速中";
   return row.data.rule ? "未限速" : "未绑定";
@@ -95,9 +99,9 @@ function status(row: Row) {
           variant="secondary"
           class="pill"
           :class="{
-            accent: status(row) === '限速中',
+            accent: status(row) === '限速中' || status(row) === '测试中',
             warm: row.pass,
-            danger: status(row) === '状态未知',
+            danger: status(row) === '状态未知' || status(row) === '接口不符',
           }"
           >{{ status(row) }}</Badge
         >
@@ -110,7 +114,8 @@ function status(row: Row) {
           {{ remain(row.pass - s.ts) }}
         </div>
         <div v-else-if="row.desired" class="strong">
-          <span v-if="status(row) !== '限速中'" class="muted">计划 </span>↓
+          <span v-if="row.testing" class="muted">测试 </span>
+          <span v-else-if="status(row) !== '限速中'" class="muted">计划 </span>↓
           {{ rate(row.desired.down) }}　↑ {{ rate(row.desired.up) }}
         </div>
         <div v-else class="help">

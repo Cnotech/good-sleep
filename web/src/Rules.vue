@@ -124,9 +124,14 @@ function add() {
     up: last.up,
   });
 }
-function chart(p: Plan): Schedule | undefined {
+function chart(
+  p: Plan,
+  anchor: Rule["anchor"] = "start",
+): Schedule | undefined {
   const a = min(p.stages[0].at);
-  const stamp = (v: string) => (min(v) + (min(v) < a ? 1440 : 0)) * 60 - 28800;
+  const offset = anchor === "wake" && min(p.end) < a ? -1440 : 0;
+  const stamp = (v: string) =>
+    (min(v) + (min(v) < a ? 1440 : 0) + offset) * 60 - 28800;
   const stages = p.stages.map((v) => ({ ...v, time: stamp(v.at) })),
     end = stamp(p.end);
   if (
@@ -179,6 +184,36 @@ const summary = (p: Plan | null) =>
   p
     ? p.stages[0].at + " – " + p.end + " · " + p.stages.length + " 个阶段"
     : "不限速";
+const cards = computed(() =>
+  data.value.rules.map((rule) => {
+    const rows = [
+      { label: "工作日", plan: rule.work, summary: summary(rule.work) },
+      {
+        label: "节假日",
+        plan: rule.same ? rule.work : rule.off,
+        summary: rule.same ? "沿用工作日" : summary(rule.off),
+      },
+    ].map(({ label, plan, summary }) => ({
+      label,
+      summary,
+      window: plan ? chart(plan, rule.anchor) : undefined,
+    }));
+    // Align both days so the start time and relative limit heights are comparable.
+    const windows = rows.flatMap((row) => (row.window ? [row.window] : []));
+    const mini = windows.length
+      ? {
+          start: Math.min(...windows.map((w) => w.stages[0].time)),
+          end: Math.max(...windows.map((w) => w.end)),
+          peak: Math.max(
+            ...windows.flatMap((w) =>
+              w.stages.map((s) => Math.max(s.down ?? 0, s.up ?? 0)),
+            ),
+          ),
+        }
+      : undefined;
+    return { rule, rows, mini };
+  }),
+);
 </script>
 <template>
   <div class="sectionhead">
@@ -196,7 +231,11 @@ const summary = (p: Plan | null) =>
     <p>分别设置工作日与节假日的限速阶段。</p>
   </Card>
   <div class="cards">
-    <Card class="panel stack" v-for="r in data.rules" :key="r.id">
+    <Card
+      class="panel stack"
+      v-for="{ rule: r, rows, mini } in cards"
+      :key="r.id"
+    >
       <div class="line">
         <h3 class="grow">{{ r.name }}</h3>
         <span class="help">{{ r.enabled ? "已启用" : "已停用" }}</span><Switch
@@ -210,11 +249,11 @@ const summary = (p: Plan | null) =>
       </div>
       <p v-if="r.description" class="help">{{ r.description }}</p>
       <div class="softbox">
-        <div class="between">
-          <span>工作日</span><b>{{ summary(r.work) }}</b>
-        </div>
-        <div class="between">
-          <span>节假日</span><b>{{ r.same ? "沿用工作日" : summary(r.off) }}</b>
+        <div v-for="row in rows" :key="row.label" class="grid gap-1">
+          <div class="between">
+            <span>{{ row.label }}</span><b>{{ row.summary }}</b>
+          </div>
+          <Chart v-if="row.window" :w="row.window" :mini="mini" />
         </div>
       </div>
       <div class="line">

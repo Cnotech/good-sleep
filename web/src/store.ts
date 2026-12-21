@@ -1,6 +1,6 @@
 import { toast as notify } from "vue-sonner";
 import { defineStore } from "pinia";
-import { ref, computed } from "vue";
+import { ref, computed, onScopeDispose } from "vue";
 export type Limit = { down: number | null; up: number | null };
 export type Stage = Limit & { at: string };
 export type Plan = { stages: Stage[]; end: string };
@@ -57,10 +57,14 @@ export type Found = {
   name: string;
   online: boolean;
 };
+export type Uplink = { device: string; logical: string; physical: string };
 export type Report = {
   version: string;
   lan: string;
   interfaces: string[];
+  ports?: Record<string, string>;
+  wan4?: Uplink[];
+  wan6?: Uplink[];
   nets: string[];
   clash: boolean;
   missing: string[];
@@ -69,6 +73,14 @@ export type Report = {
   ipv6: boolean;
   clients: Found[];
 };
+export function isUplink(report: Report | undefined, name: string) {
+  return (
+    !!name &&
+    [...(report?.wan4 ?? []), ...(report?.wan6 ?? [])].some(
+      (w) => w.device === name || w.physical === name,
+    )
+  );
+}
 export type Status = {
   checked: number;
   synced: number;
@@ -78,6 +90,7 @@ export type Status = {
 };
 export type Row = {
   data: Device;
+  testing: boolean;
   window: Schedule | null;
   desired: Limit | null;
   pass: number | null;
@@ -140,6 +153,30 @@ export const useApp = defineStore("app", () => {
     dialogOpen = ref(false),
     dialogError = ref("");
   let epoch = 0;
+  let clockOffset = 0;
+  let clockTimer: number | undefined;
+  function tick() {
+    const now = Date.now();
+    ts.value = Math.floor(now / 1000) + clockOffset;
+    clockTimer = window.setTimeout(tick, 1000 - (now % 1000));
+  }
+  function stopClock() {
+    window.clearTimeout(clockTimer);
+    clockTimer = undefined;
+    clockOffset = 0;
+  }
+  onScopeDispose(stopClock);
+  function syncClock(serverSeconds: number, sent: number) {
+    const received = Date.now();
+    // The server reports whole seconds sampled somewhere during the request.
+    // Ignore differences explained by rounding or network delay.
+    const midpoint = (sent + received) / 2;
+    const offset = serverSeconds - Math.floor(midpoint / 1000);
+    if (Math.abs(offset - clockOffset) > 1 + (received - sent) / 2000)
+      clockOffset = offset;
+    window.clearTimeout(clockTimer);
+    tick();
+  }
   function toast(msg: string, err = false) {
     if (err && dialogOpen.value) dialogError.value = msg;
     else if (err) notify.error(msg, { duration: 6500 });
@@ -147,17 +184,19 @@ export const useApp = defineStore("app", () => {
   }
   async function refresh() {
     const id = ++epoch;
+    const sent = Date.now();
     try {
       const r = await fetch("/api", { cache: "no-store" });
       if (!r.ok) throw Error();
       const d = await r.json();
       if (id != epoch) return;
       if (d.auth === false) {
+        stopClock();
         initialized.value = d.initialized;
         data.value = undefined;
       } else {
         data.value = d;
-        ts.value = d.now;
+        syncClock(d.now, sent);
       }
       offline.value = false;
       ready.value = true;
@@ -171,6 +210,7 @@ export const useApp = defineStore("app", () => {
   ): Promise<T> {
     const resp = await fetch("/api", {
       method: "POST",
+      keepalive: op === "test_stop",
       headers: { "Content-Type": "application/json", "X-Good-Sleep": "1" },
       body: JSON.stringify({ op, revision: data.value?.revision, ...payload }),
     });
@@ -212,6 +252,14 @@ export const useApp = defineStore("app", () => {
   const rule = (id?: string | null) =>
     data.value?.rules.find((r) => r.id === id);
   const router = (id: string) => data.value?.routers.find((r) => r.id === id);
+  const port = (d: Device) => status(d.router)?.report.ports?.[d.mac];
+  function portMismatch(d: Device) {
+    const detected = port(d);
+    const configured = router(d.router)?.interface;
+    return detected && configured && detected !== configured
+      ? `终端接在 ${detected}，当前限速接口为 ${configured}。请核对路由器的 LAN 实际接口。`
+      : "";
+  }
   function actual(row: Row) {
     return status(row.data.router)?.applied[row.data.mac];
   }
@@ -244,6 +292,8 @@ export const useApp = defineStore("app", () => {
     status,
     rule,
     router,
+    port,
+    portMismatch,
     actual,
     pending,
     faults,

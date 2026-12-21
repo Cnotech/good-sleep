@@ -191,6 +191,12 @@ pub struct Status {
     #[serde(skip)]
     pub tried: Targets,
 }
+// Dialog-scoped overrides never enter the configuration or its backups.
+pub struct LimitTest {
+    pub token: String,
+    pub limit: Limit,
+    pub expires: i64,
+}
 pub struct Inner {
     pub data: Data,
     pub db: Connection,
@@ -200,6 +206,7 @@ pub struct Inner {
     pub sessions: HashMap<String, i64>,
     pub failures: Vec<i64>,
     pub status: HashMap<String, Status>,
+    pub limit_tests: HashMap<String, LimitTest>,
 }
 #[derive(Clone)]
 pub struct App {
@@ -214,7 +221,9 @@ impl App {
         fs::create_dir_all(dir)?;
         let lock = fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
             .open(dir.join("sleep.lock"))?;
         lock.try_lock()
             .context("数据目录被占用，请勿同时运行多个实例")?;
@@ -282,6 +291,7 @@ impl App {
                 sessions: HashMap::new(),
                 failures: vec![],
                 status: HashMap::new(),
+                limit_tests: HashMap::new(),
             })),
             notify: Arc::new(Notify::new()),
         })

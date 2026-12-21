@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
+import type { Row } from "../src/store";
 
 test("初始化、规则、设备、放行、日历、加密迁移和移动界面", async ({
   page,
@@ -101,6 +102,13 @@ test("初始化、规则、设备、放行、日历、加密迁移和移动界�
     await btn("切换主题").click();
     await btn("展开导航").click();
     await nav("限速规则");
+    const minis = page.locator(".mini-plot");
+    await expect(minis).toHaveCount(2);
+    await expect(minis.locator(".y-axis, .legend, .tick")).toHaveCount(0);
+    await expect(minis.first().locator(".point")).toHaveCount(2);
+    await minis.first().locator(".plotgrid").hover();
+    await expect(minis.first().locator(".tip")).toContainText("20 KB/s");
+    await capture("mobile-rule-summary");
     await btn("删除规则").first().click();
     await btn("确认删除").click();
     await expect(
@@ -278,6 +286,13 @@ test("初始化、规则、设备、放行、日历、加密迁移和移动界�
     await expect(week.locator(".legend")).toContainText("10 KB/s");
     await btn("保存规则").click();
     await expect(dialog).toHaveCount(0);
+    await expect(minis).toHaveCount(4);
+    const traces = minis.locator("g.future path[stroke]");
+    await expect(traces).toHaveCount(6);
+    expect(await traces.nth(2).getAttribute("d")).toEqual(
+      await traces.nth(4).getAttribute("d"),
+    );
+    await capture("rule-summary");
     await nav("概览");
     await expect(btn("临时放行")).toBeVisible({ timeout: 11000 });
     const live = page
@@ -320,6 +335,29 @@ test("初始化、规则、设备、放行、日历、加密迁移和移动界�
     await nav("终端设备");
     await btn("添加终端").click();
     await dialog.getByText("客厅电视", { exact: false }).click();
+    await btn("保存终端").click();
+    const tv = page.locator(".device").filter({ hasText: "客厅电视" });
+    const testLimit = tv.getByRole("button", { name: "测试", exact: true });
+    const applied = async () => {
+      const snapshot = await (
+        await page.request.get(new URL("/api", page.url()).href)
+      ).json();
+      const { data } = snapshot.devices.find(
+        (r: Row) => r.data.name === "客厅电视",
+      );
+      return snapshot.status[data.router].applied[data.mac] ?? null;
+    };
+    await size(390);
+    await testLimit.click();
+    await expect(dialog).toContainText("未绑定规则");
+    await capture("limit-test");
+    await btn("开始测试").click();
+    await expect(dialog.getByText("测试规则已下发")).toBeVisible();
+    expect(await applied()).toEqual({ down: 1600000, up: null });
+    await btn("关闭").click();
+    await expect.poll(applied).toBeNull();
+    await size(1360);
+    await tv.getByRole("button", { name: "编辑" }).click();
     await dialog.getByRole("combobox", { name: "关联规则" }).click();
     await page.getByRole("option", { name: "测试计划" }).click();
     await expect(
@@ -328,11 +366,90 @@ test("初始化、规则、设备、放行、日历、加密迁移和移动界�
     await capture("device");
     await btn("保存终端").click();
     await expect(page.locator(".device")).toHaveCount(4);
+    await expect.poll(applied).not.toBeNull();
+    const original = await applied();
+    await testLimit.click();
+    await dialog.getByLabel("下载速度").fill("");
+    await expect(btn("开始测试")).toBeDisabled();
+    await dialog.getByLabel("下载速度").fill("67");
+    await dialog.getByLabel("上传速度").fill("35");
+    await btn("开始测试").click();
+    await expect(dialog.getByText("测试规则已下发")).toBeVisible();
+    expect(await applied()).toEqual({ down: 536000, up: 280000 });
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect.poll(applied).toEqual(original);
+    await testLimit.click();
+    await btn("开始测试").click();
+    await expect(dialog.getByText("测试规则已下发")).toBeVisible();
+    await btn("结束测试并恢复").click();
+    await expect.poll(applied).toEqual(original);
+    await testLimit.click();
+    await btn("开始测试").click();
+    await expect(dialog.getByText("测试规则已下发")).toBeVisible();
+    await page.reload();
+    await expect.poll(applied).toEqual(original);
+    await expect(testLimit).toBeEnabled();
     await btn("移除终端").last().click();
     await expect(page.getByRole("alertdialog")).toBeVisible();
     await btn("取消").click();
     await expect(page.locator(".device")).toHaveCount(4);
     await nav("路由器");
+    await expect(page.getByText("模拟路由器")).toBeVisible();
+    // Show a saved multi-port OpenWrt connection without contacting a router.
+    let lan = "eth0";
+    await page.route("**/api", async (route) => {
+      const req = route.request();
+      if (req.method() === "GET") {
+        const response = await route.fetch();
+        const state = await response.json();
+        const r = state.routers[0];
+        Object.assign(r, {
+          kind: "openwrt",
+          name: "OpenWrt",
+          host: "192.168.5.1",
+          port: 22,
+          user: "root",
+          interface: lan,
+        });
+        Object.assign(state.status[r.id].report, {
+          version: "OpenWrt",
+          interfaces: ["eth0", "eth2", "eth3"],
+          ports: { [state.devices[0].data.mac]: "eth2" },
+          wan4: [{ device: "eth1", logical: "wan", physical: "eth1" }],
+          wan6: [{ device: "eth1", logical: "wan6", physical: "eth1" }],
+        });
+        await route.fulfill({ json: state });
+      } else if (req.postDataJSON().op === "router_interface") {
+        const payload = req.postDataJSON();
+        expect(Object.keys(payload).sort()).toEqual([
+          "id",
+          "interface",
+          "op",
+          "revision",
+        ]);
+        lan = payload.interface;
+        await route.fulfill({ json: {} });
+      } else await route.continue();
+    });
+    await page.reload();
+    await expect(page.getByText("eth1", { exact: true })).toHaveCount(2);
+    await capture("router-ports");
+    await btn("配置接口").click();
+    await expect(btn("验证并切换")).toBeDisabled();
+    await dialog.getByLabel("LAN 实际接口").fill("eth1");
+    await expect(dialog.getByRole("alert")).toContainText("外网出口");
+    await expect(btn("验证并切换")).toBeDisabled();
+    await dialog.getByRole("radio", { name: "eth2" }).click();
+    await expect(dialog.getByLabel("LAN 实际接口")).toHaveValue("eth2");
+    await size(390);
+    await capture("switch-port");
+    await btn("验证并切换").click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByText("eth2", { exact: true })).toBeVisible();
+    await page.unroute("**/api");
+    await size(1360);
+    await page.reload();
     await expect(page.getByText("模拟路由器")).toBeVisible();
     await btn("添加路由器").click();
     await dialog.getByLabel("局域网 IP 地址").fill("0.0.0.0");
@@ -438,6 +555,38 @@ test("初始化、规则、设备、放行、日历、加密迁移和移动界�
     await btn("确认移除").click();
     await expect(page.getByRole("alertdialog")).toHaveCount(0);
     await expect(page.locator(".device")).toHaveCount(3);
+    await test.step("轮询返回上一秒的时间时，概览时钟仍连续走秒", async () => {
+      await nav("概览");
+      const start = Date.parse("2026-12-21T22:03:54.500+08:00");
+      await page.clock.install({ time: start - 10000 });
+      await page.clock.pauseAt(new Date(start));
+      let poll = 0;
+      await page.route("**/api", async (route) => {
+        const i = poll++;
+        await route.fulfill({
+          json: {
+            now: Math.floor(start / 1000) + i * 5 - (i === 1 ? 1 : 0),
+            date: "2026-12-21",
+            today: {},
+            tomorrow: { off: i === 1 },
+            status: {},
+            devices: [],
+            routers: [],
+          },
+        });
+      });
+      await page.reload();
+      const clock = page.locator(".bigtime");
+      await expect(clock).toHaveText("22:03:54");
+      await page.clock.runFor(5000);
+      await expect(page.locator(".greeting")).toContainText("明天是节假日");
+      await expect(clock).toHaveText("22:03:59");
+      await page.clock.runFor(500);
+      await expect(clock).toHaveText("22:04:00");
+      await page.clock.runFor(4500);
+      await expect(page.locator(".greeting")).toContainText("明天是工作日");
+      await expect(clock).toHaveText("22:04:04");
+    });
     expect(errors).toEqual([]);
   } finally {
     server.kill();
