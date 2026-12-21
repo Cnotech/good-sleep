@@ -1,0 +1,14 @@
+services:
+  good-sleep:
+    image: good-sleep:local
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${GS_PORT:-8732}:8732"
+    volumes:
+      - sleep-data:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  sleep-data:
