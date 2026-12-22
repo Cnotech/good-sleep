@@ -18,12 +18,12 @@
 
 ### 从源码构建
 
-本项目使用 Rust 2024 和 Node.js 24。先构建前端，再构建 Rust。运行时无需 Node.js、外部 SSH 客户端或 SQLite 服务。
+本项目使用 Rust 2024、Node.js 24 和 pnpm。首次使用时运行 `corepack enable pnpm`，Corepack 会按 `web/package.json` 指定的版本运行 pnpm。先构建前端，再构建 Rust。运行时无需 Node.js、外部 SSH 客户端或 SQLite 服务。
 
 ```sh
 cd web
-npm ci
-npm run build
+pnpm install --frozen-lockfile
+pnpm run build
 cd ..
 cargo build --locked --release
 ./target/release/good-sleep

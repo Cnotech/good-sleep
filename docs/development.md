@@ -71,19 +71,20 @@
 
 ```sh
 cd web
-npm ci
-npm run build
+corepack enable pnpm
+pnpm install --frozen-lockfile
+pnpm run build
 cd ..
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked
 cd web
-npx playwright install chromium
-npm test
+pnpm exec playwright install chromium
+pnpm test
 ```
 
-开发时启动 `cargo run`，另开终端在 `web` 目录运行 `npm run dev`，Vite 将 API 代理到 127.0.0.1 的 8732 端口。单独执行 cargo 构建而没有 web/dist 时，仅后端可用。
+开发时启动 `cargo run`，另开终端在 `web` 目录运行 `pnpm run dev`，Vite 将 API 代理到 127.0.0.1 的 8732 端口。单独执行 cargo 构建而没有 web/dist 时，仅后端可用。
 
 ### 可选 UTM 联调
 
@@ -94,5 +95,5 @@ export GS_TEST_KEY="$HOME/GoodSleep-Lab/id_ed25519"
 export GS_TEST_FINGERPRINT="$(ssh-keygen -lf "$HOME/GoodSleep-Lab/known_hosts" | awk 'NR==1 {print $2}')"
 cargo test --locked live_openwrt -- --ignored --nocapture
 cd web
-npm test
+pnpm test
 ```

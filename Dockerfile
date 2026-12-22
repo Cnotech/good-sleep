@@ -1,9 +1,9 @@
 FROM node:24-bookworm-slim AS ui
 WORKDIR /web
-COPY web/package*.json ./
-RUN npm ci
+COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+RUN corepack enable pnpm && pnpm install --frozen-lockfile
 COPY web/ ./
-RUN npm run build
+RUN pnpm run build
 
 FROM rust:slim-bookworm AS builder
 WORKDIR /code

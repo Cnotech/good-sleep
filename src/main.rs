@@ -53,7 +53,7 @@ async fn asset(uri: Uri) -> Response {
     }
     (
         StatusCode::NOT_FOUND,
-        "未嵌入前端。请在 web 下执行 npm ci && npm run build，再重新构建 Rust 程序。",
+        "未嵌入前端。请在 web 下执行 pnpm install --frozen-lockfile && pnpm run build，再重新构建 Rust 程序。",
     )
         .into_response()
 }
